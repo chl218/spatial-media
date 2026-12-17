@@ -25,6 +25,9 @@ import os
 import sys
 import platform
 import ctypes
+import shutil
+import subprocess
+import tempfile
 import traceback
 
 try:
@@ -62,6 +65,52 @@ def make_dpi_aware():
 make_dpi_aware()
 
 
+class ConversionError(Exception):
+    """Raised when an MKV file cannot be converted to MP4."""
+
+
+def is_mkv(filename):
+    return os.path.splitext(filename)[1].lower() == ".mkv"
+
+
+def convert_mkv_to_mp4(input_file, output_dir):
+    """Copies the video and audio streams of an MKV file into a new MP4 file.
+
+    Streams are not re-encoded. Subtitles and attachments are dropped, since
+    most of the formats used in MKV files cannot be stored in MP4.
+
+    Args:
+      input_file: string, path of the MKV file.
+      output_dir: string, existing directory to create the MP4 file in.
+
+    Returns:
+      string, path of the new MP4 file.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ConversionError(
+            "Opening MKV files requires ffmpeg. Install it, make sure it is on "
+            "your PATH, then restart this application.")
+
+    handle, output_file = tempfile.mkstemp(suffix=".mp4", dir=output_dir)
+    os.close(handle)
+    result = subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", input_file,
+         "-map", "0:V", "-map", "0:a?", "-c", "copy", output_file],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        # Avoids flashing a console window; only defined on Windows.
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0:
+        os.remove(output_file)
+        raise ConversionError(
+            "ffmpeg could not convert %s to MP4:\n\n%s"
+            % (ntpath.basename(input_file), result.stderr.strip()[-1000:]))
+    return output_file
+
+
 class Console():
     def __init__(self):
         self.log = []
@@ -72,20 +121,51 @@ class Console():
 
 
 class Application(tk.Frame):
+    def get_mp4_source(self, input_file):
+        """Returns the file to read for input_file, converting it if it is MKV."""
+        if not is_mkv(input_file):
+            return input_file
+        if input_file == self.in_file and self.converted_in_file:
+            return self.converted_in_file
+
+        self.set_message("Converting %s to MP4..." % ntpath.basename(input_file))
+        self.update_idletasks()
+        return convert_mkv_to_mp4(input_file, self.temp_dir.name)
+
+    def clear_converted_file(self):
+        if self.converted_in_file:
+            os.remove(self.converted_in_file)
+            self.converted_in_file = None
+
     def action_open(self):
         """Triggers open file dialog, reading new files' metadata."""
         tmp_in_files = filedialog.askopenfilenames(**self.open_options)
         if not tmp_in_files:
             return
         
+        self.clear_converted_file()
+
         # Process first file to show in the UI
         self.in_file = tmp_in_files[0]
         self.all_files = tmp_in_files  # Store all selected files
-        
+
+        if is_mkv(self.in_file):
+            self.disable_state()
+            try:
+                self.converted_in_file = self.get_mp4_source(self.in_file)
+            except ConversionError as error:
+                self.set_error("Failed to load file %s" % ntpath.basename(self.in_file))
+                self.var_spherical.set(0)
+                self.var_spatial_audio.set(0)
+                self.button_open.configure(state="normal")
+                messagebox.showerror("Error", str(error), parent=self)
+                return
+
         self.set_message(f"Selected {len(tmp_in_files)} files. Current file: {ntpath.basename(self.in_file)}")
-        
+
         console = Console()
-        parsed_metadata = metadata_utils.parse_metadata(self.in_file, console.append)
+        parsed_metadata = metadata_utils.parse_metadata(
+            self.converted_in_file or self.in_file, console.append)
 
         metadata = None
         audio_metadata = None
@@ -155,11 +235,13 @@ class Application(tk.Frame):
 
         console = Console()
         success_count = 0
+        conversion_errors = []
+        output_files = set()
         
         for input_file in self.all_files:
             split_filename = os.path.splitext(ntpath.basename(input_file))
             base_filename = split_filename[0]
-            extension = split_filename[1]
+            extension = ".mp4" if is_mkv(input_file) else split_filename[1]
             
             # Create output filename for each file
             # Fix: Use self.save_file directly as it's already the correct directory path
@@ -169,19 +251,40 @@ class Application(tk.Frame):
                 f"{base_filename}_injected{extension}"
             )
             
+            # MKV files are saved as MP4, so video.mkv and video.mp4 would
+            # otherwise overwrite each other.
+            if os.path.normcase(output_file) in output_files:
+                output_file = os.path.join(
+                    self.save_file,
+                    f"{base_filename}_{split_filename[1][1:]}_injected{extension}"
+                )
+            output_files.add(os.path.normcase(output_file))
+
+            source_file = None
             try:
+                source_file = self.get_mp4_source(input_file)
                 metadata_utils.inject_metadata(
-                    input_file, output_file, metadata, console.append
+                    source_file, output_file, metadata, console.append
                 )
                 success_count += 1
+            except ConversionError as e:
+                console.append(str(e))
+                conversion_errors.append(str(e))
             except Exception as e:
                 console.append(f"Error processing {ntpath.basename(input_file)}: {str(e)}")
-        
+            finally:
+                # The first file's conversion is kept in case it is injected
+                # again with other options.
+                if source_file not in (None, input_file, self.converted_in_file):
+                    os.remove(source_file)
+
         self.set_message(
             f"Successfully processed {success_count} out of {len(self.all_files)} files"
         )
         self.button_open.configure(state="normal")
         self.update_state()
+        if conversion_errors:
+            messagebox.showerror("Error", "\n\n".join(conversion_errors), parent=self)
 
     def action_inject(self):
         """Inject metadata into new save files."""
@@ -341,7 +444,7 @@ class Application(tk.Frame):
         master.config(menu=tk.Menu(master))
         self.title = "Spatial Media Metadata Injector"
         self.open_options = {}
-        self.open_options["filetypes"] = [("Videos", ("*.mov", "*.mp4"))]
+        self.open_options["filetypes"] = [("Videos", ("*.mov", "*.mp4", "*.mkv"))]
         self.open_options["multiple"] = True  # Enable multiple file selection
 
         self.save_options = {}
@@ -352,6 +455,8 @@ class Application(tk.Frame):
 
         self.in_file = None
         self.all_files = []  # Store all selected files
+        self.converted_in_file = None  # MP4 copy of in_file, if it is MKV
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="spatialmedia_")
         self.disable_state()
         self.enable_state()
         master.attributes("-topmost", True)
